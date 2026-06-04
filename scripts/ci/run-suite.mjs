@@ -90,7 +90,7 @@ const suites = new Map([
     "testcafe",
     {
       compileFrom: ["testcafe-reporter-allure-official"],
-      testCommands: [createWorkspaceScriptCommand("testcafe-reporter-allure-official", "test")],
+      testCommands: [createVitestCommand("testcafe-reporter-allure-official", { browserHeavy: true })],
     },
   ],
 ]);
