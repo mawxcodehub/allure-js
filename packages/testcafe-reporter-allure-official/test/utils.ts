@@ -62,7 +62,12 @@ type AllureResultsWithTimestamps = AllureResults & {
 };
 
 const ALLURE_TEST_RUNTIME_KEY = "allureTestRuntime";
-const DEFAULT_BROWSER_ARGS = process.platform === "linux" ? "--guest --no-sandbox" : "--guest";
+const DEFAULT_BROWSER_ARGS = [
+  "--guest",
+  "--password-store=basic",
+  ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
+  ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+].join(" ");
 const createChromiumBrowserAlias = (browserPath?: string) =>
   browserPath
     ? `chromium:${browserPath}:headless ${DEFAULT_BROWSER_ARGS}`

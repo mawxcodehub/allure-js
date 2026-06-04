@@ -120,6 +120,8 @@ jobs:
           - id: mocha-b
             requirePwChromium: false
           - id: midweight
+            requirePwChromium: false
+          - id: testcafe
             requirePwChromium: true
     steps:
       - uses: actions/checkout@v6
