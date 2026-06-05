@@ -63,25 +63,24 @@ type AllureResultsWithTimestamps = AllureResults & {
 
 const ALLURE_TEST_RUNTIME_KEY = "allureTestRuntime";
 const DEFAULT_BROWSER_ARGS = [
-  "--guest",
-  "--password-store=basic",
   ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
-  ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+  ...(process.platform === "linux" ? ["--no-sandbox", "--password-store=basic"] : []),
 ].join(" ");
-const createChromiumBrowserAlias = (browserPath?: string) =>
-  browserPath
-    ? `chromium:${browserPath}:headless ${DEFAULT_BROWSER_ARGS}`
-    : `chromium:headless ${DEFAULT_BROWSER_ARGS}`;
+const createTestCafeBrowserAlias = (browserPath?: string) => {
+  const browserAlias = browserPath ? `chrome:${browserPath}:headless` : "chromium:headless";
+
+  return [browserAlias, DEFAULT_BROWSER_ARGS].filter(Boolean).join(" ");
+};
 const DEFAULT_BROWSER = (() => {
   if (process.env.TESTCAFE_BROWSER) {
     return process.env.TESTCAFE_BROWSER;
   }
 
   if (process.env.PW_CHROMIUM_PATH) {
-    return createChromiumBrowserAlias(process.env.PW_CHROMIUM_PATH);
+    return createTestCafeBrowserAlias(process.env.PW_CHROMIUM_PATH);
   }
 
-  return createChromiumBrowserAlias();
+  return createTestCafeBrowserAlias();
 })();
 
 const CONTENT_TYPE_BY_EXTENSION: Record<string, string> = {
