@@ -82,6 +82,12 @@ const DEFAULT_BROWSER = (() => {
 
   return createTestCafeBrowserAlias();
 })();
+const TESTCAFE_DEBUG_ENABLED = process.env.TESTCAFE_DEBUG === "1";
+const TESTCAFE_CAPTURE_BROWSER_LOGS = process.env.TESTCAFE_CAPTURE_BROWSER_LOGS === "1";
+const TESTCAFE_BROWSER_LOG_DIR = process.env.TESTCAFE_BROWSER_LOG_DIR;
+const DEFAULT_RUN_OPTIONS: Record<string, unknown> = {
+  disableNativeAutomation: true,
+};
 
 const CONTENT_TYPE_BY_EXTENSION: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -131,6 +137,146 @@ const createEmptyResults = (): AllureResultsWithTimestamps => ({
   envInfo: undefined,
   timestamps: new Map(),
 });
+
+const serializeDiagnosticValue = (value: unknown) => {
+  try {
+    return JSON.stringify(
+      value,
+      (_key, nestedValue) => {
+        if (nestedValue instanceof Error) {
+          return {
+            name: nestedValue.name,
+            message: nestedValue.message,
+            stack: nestedValue.stack,
+          };
+        }
+
+        return nestedValue;
+      },
+      2,
+    );
+  } catch {
+    return String(value);
+  }
+};
+
+const logTestCafeDebug = (message: string, value?: unknown) => {
+  if (!TESTCAFE_DEBUG_ENABLED) {
+    return;
+  }
+
+  const suffix = value === undefined ? "" : ` ${serializeDiagnosticValue(value)}`;
+
+  console.error(`[testcafe-inline] ${message}${suffix}`);
+};
+
+const isBrowserDescriptor = (browser: TestCafeBrowserOption): browser is { path: string; cmd?: string } =>
+  typeof browser === "object" &&
+  browser !== null &&
+  !Array.isArray(browser) &&
+  "path" in browser &&
+  typeof browser.path === "string";
+
+const getBrowserDebugInfo = async (browser: TestCafeBrowserOption) => {
+  if (!isBrowserDescriptor(browser)) {
+    return {
+      browser,
+      pwChromiumPath: process.env.PW_CHROMIUM_PATH,
+    };
+  }
+
+  try {
+    const browserStat = await stat(browser.path);
+
+    return {
+      browser,
+      pwChromiumPath: process.env.PW_CHROMIUM_PATH,
+      executable: {
+        exists: true,
+        size: browserStat.size,
+        modifiedAt: browserStat.mtime.toISOString(),
+      },
+    };
+  } catch (error) {
+    return {
+      browser,
+      pwChromiumPath: process.env.PW_CHROMIUM_PATH,
+      executable: {
+        exists: false,
+        error,
+      },
+    };
+  }
+};
+
+const quoteChromeArgumentValue = (value: string) => `"${value.replace(/"/g, '\\"')}"`;
+
+const createBrowserLogPath = async (testDir: string) => {
+  if (!TESTCAFE_CAPTURE_BROWSER_LOGS) {
+    return undefined;
+  }
+
+  const logDir = TESTCAFE_BROWSER_LOG_DIR || testDir;
+
+  await mkdir(logDir, { recursive: true });
+
+  return join(logDir, `chrome-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
+};
+
+const appendBrowserArgs = (browser: TestCafeBrowserOption, browserArgs: string): TestCafeBrowserOption => {
+  if (Array.isArray(browser)) {
+    return browser.map((browserOption) => appendBrowserArgs(browserOption, browserArgs));
+  }
+
+  if (isBrowserDescriptor(browser)) {
+    return {
+      ...browser,
+      cmd: [browser.cmd, browserArgs].filter(Boolean).join(" "),
+    };
+  }
+
+  return `${browser} ${browserArgs}`;
+};
+
+const withBrowserProcessLog = async (browser: TestCafeBrowserOption, testDir: string) => {
+  const browserLogPath = await createBrowserLogPath(testDir);
+
+  if (!browserLogPath) {
+    return {
+      browser,
+      browserLogPath,
+    };
+  }
+
+  return {
+    browser: appendBrowserArgs(
+      browser,
+      ["--enable-logging", "--v=1", `--log-file=${quoteChromeArgumentValue(browserLogPath)}`].join(" "),
+    ),
+    browserLogPath,
+  };
+};
+
+const logBrowserProcessLog = async (browserLogPath?: string) => {
+  if (!browserLogPath) {
+    return;
+  }
+
+  try {
+    const browserLog = await readFile(browserLogPath, "utf8");
+
+    logTestCafeDebug("browser process log", {
+      path: browserLogPath,
+      bytes: browserLog.length,
+      content: browserLog,
+    });
+  } catch (error) {
+    logTestCafeDebug("browser process log unavailable", {
+      path: browserLogPath,
+      error,
+    });
+  }
+};
 
 const restoreAllureTestRuntime = (runtime: unknown) => {
   if (runtime === undefined) {
@@ -337,7 +483,7 @@ export const runTestCafeInlineTest = async (
     testDirName,
     screenshots = false,
     video = false,
-    runOptions = { disableNativeAutomation: true },
+    runOptions = {},
     projectCwd,
     projectCwdRelative,
     reporterConfig = {},
@@ -347,6 +493,8 @@ export const runTestCafeInlineTest = async (
   const executionCwd = projectCwd ?? (projectCwdRelative ? join(testDir, projectCwdRelative) : testDir);
   const resolvedResultsDir = isAbsolute(resultsDir) ? resultsDir : join(executionCwd, resultsDir);
   const packageJsonPath = join(executionCwd, "package.json");
+  const effectiveRunOptions = { ...DEFAULT_RUN_OPTIONS, ...runOptions };
+  const { browser: effectiveBrowser, browserLogPath } = await withBrowserProcessLog(browser, testDir);
   const shouldCreateFixturePackageJson = createFixturePackageJson && isPathInside(testDir, packageJsonPath);
   const previousAllureRuntime = (globalThis as Record<string, unknown>)[ALLURE_TEST_RUNTIME_KEY];
   const oldCwd = process.cwd();
@@ -393,12 +541,24 @@ export const runTestCafeInlineTest = async (
     await withEnv({ ...env, TESTCAFE_BASE_URL: staticServer.baseUrl }, async () => {
       process.chdir(executionCwd);
 
+      logTestCafeDebug("createTestCafe start", {
+        host: "127.0.0.1",
+        platform: process.platform,
+        node: process.version,
+        cwd: executionCwd,
+        baseUrl: staticServer.baseUrl,
+        testFiles,
+        browser: await getBrowserDebugInfo(effectiveBrowser),
+        browserLogPath,
+        runOptions: effectiveRunOptions,
+      });
       const testcafe = await createTestCafe("127.0.0.1");
+      logTestCafeDebug("createTestCafe done");
 
       try {
         const runner = testcafe.createRunner();
 
-        runner.src(testFiles).browsers(browser);
+        runner.src(testFiles).browsers(effectiveBrowser);
         if (typeof concurrency === "number" && concurrency > 1) {
           runner.concurrency(concurrency);
         }
@@ -458,7 +618,10 @@ export const runTestCafeInlineTest = async (
         }
 
         await step("run testcafe", async (ctx) => {
-          await ctx.parameter("Browser", JSON.stringify(browser));
+          await ctx.parameter("Browser", JSON.stringify(effectiveBrowser));
+          if (browserLogPath) {
+            await ctx.parameter("Browser log", browserLogPath);
+          }
           if (typeof concurrency === "number") {
             await ctx.parameter("Concurrency", String(concurrency));
           }
@@ -467,15 +630,30 @@ export const runTestCafeInlineTest = async (
             await attachment("Extra environment variables", JSON.stringify(env), ContentType.JSON);
           }
 
-          const failed = await runner.run({
+          const runnerOptions = {
             skipJsErrors: true,
-            ...runOptions,
-          });
+            ...effectiveRunOptions,
+          };
+          logTestCafeDebug("runner.run start", { options: runnerOptions });
+
+          let failed: number;
+
+          try {
+            failed = await runner.run(runnerOptions);
+          } catch (error) {
+            logTestCafeDebug("runner.run error", error);
+            await logBrowserProcessLog(browserLogPath);
+            throw error;
+          }
+
+          logTestCafeDebug("runner.run done", { failed });
 
           await ctx.parameter("Failed tests", String(failed));
         });
       } finally {
+        logTestCafeDebug("testcafe.close start");
         await testcafe.close();
+        logTestCafeDebug("testcafe.close done");
       }
     });
 

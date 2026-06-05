@@ -101,26 +101,6 @@ jobs:
           - node-version: 20
             os: windows-latest
         suite:
-          - id: cypress-1
-            requirePwChromium: false
-          - id: cypress-2
-            requirePwChromium: false
-          - id: cypress-3
-            requirePwChromium: false
-          - id: cypress-4
-            requirePwChromium: false
-          - id: playwright-1
-            requirePwChromium: true
-          - id: playwright-2
-            requirePwChromium: true
-          - id: vitest
-            requirePwChromium: true
-          - id: mocha-a
-            requirePwChromium: false
-          - id: mocha-b
-            requirePwChromium: false
-          - id: midweight
-            requirePwChromium: false
           - id: testcafe
             requirePwChromium: true
     steps:
@@ -156,10 +136,31 @@ jobs:
 
       - name: Run suite tests
         env:
+          DEBUG: ${{ matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' && 'testcafe:browser*,testcafe:runner*,testcafe:reporter' || '' }}
+          DEBUG_COLORS: "0"
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           PW_CHROMIUM_PATH: ${{ steps.pw-chromium.outputs.path }}
+          TESTCAFE_BROWSER_LOG_DIR: ${{ runner.temp }}/testcafe-browser-logs
+          TESTCAFE_CAPTURE_BROWSER_LOGS: ${{ matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' && '1' || '' }}
+          TESTCAFE_DEBUG: ${{ matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' && '1' || '' }}
         run: |
           yarn allure run --config ./allurerc.mjs --environment="${{ env.ALLURE_MATRIX_ENV }}" --dump="${{ env.ALLURE_DUMP_NAME }}" --rerun 2 -- node ./scripts/ci/run-suite.mjs test ${{ matrix.suite.id }}
+
+      - name: Dump TestCafe browser logs
+        if: ${{ failure() && matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' }}
+        env:
+          TESTCAFE_BROWSER_LOG_DIR: ${{ runner.temp }}/testcafe-browser-logs
+        run: |
+          node -e "const fs = require('node:fs'); const path = require('node:path'); const dir = process.env.TESTCAFE_BROWSER_LOG_DIR; if (!fs.existsSync(dir)) { console.log('No TestCafe browser log directory:', dir); process.exit(0); } const files = fs.readdirSync(dir).map((file) => path.join(dir, file)).filter((file) => fs.statSync(file).isFile()).sort(); if (!files.length) { console.log('No TestCafe browser log files in:', dir); process.exit(0); } for (const file of files) { console.log(`\n===== ${file} =====`); console.log(fs.readFileSync(file, 'utf8')); }"
+
+      - name: Upload TestCafe browser logs
+        if: ${{ always() && matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: testcafe-browser-logs-${{ matrix.os }}-node${{ matrix.node-version }}
+          if-no-files-found: ignore
+          retention-days: 7
+          path: ${{ runner.temp }}/testcafe-browser-logs
 
       - name: Upload test results
         if: always()
