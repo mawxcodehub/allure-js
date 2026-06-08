@@ -209,7 +209,9 @@ const getBrowserDebugInfo = async (browser: TestCafeBrowserOption) => {
   }
 };
 
-const quoteChromeArgumentValue = (value: string) => `"${value.replace(/"/g, '\\"')}"`;
+const quoteChromeArgumentValue = (value: string) => JSON.stringify(value.replaceAll("\\", "/"));
+
+const tailText = (value: string, maxLines = 200) => value.split(/\r?\n/).slice(-maxLines).join("\n");
 
 const createBrowserLogPath = async (testDir: string) => {
   if (!TESTCAFE_CAPTURE_BROWSER_LOGS) {
@@ -268,7 +270,7 @@ const logBrowserProcessLog = async (browserLogPath?: string) => {
     logTestCafeDebug("browser process log", {
       path: browserLogPath,
       bytes: browserLog.length,
-      content: browserLog,
+      tail: tailText(browserLog),
     });
   } catch (error) {
     logTestCafeDebug("browser process log unavailable", {
