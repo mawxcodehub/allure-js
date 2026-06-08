@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
@@ -441,7 +442,10 @@ const withEnv = async (env: Record<string, string | undefined>, body: () => Prom
 
 const startStaticServer = async (rootDir: string) => {
   const resolvedRoot = resolve(rootDir);
+  const sockets = new Set<Socket>();
   const server = createServer(async (req, res) => {
+    res.setHeader("Connection", "close");
+
     try {
       const requestUrl = new URL(req.url ?? "/", "http://127.0.0.1");
       const pathname = decodeURIComponent(requestUrl.pathname === "/" ? "/index.html" : requestUrl.pathname);
@@ -464,6 +468,11 @@ const startStaticServer = async (rootDir: string) => {
     }
   });
 
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.once("close", () => sockets.delete(socket));
+  });
+
   await new Promise<void>((resolvePromise, rejectPromise) => {
     server.once("error", rejectPromise);
     server.listen(0, "127.0.0.1", () => {
@@ -482,7 +491,17 @@ const startStaticServer = async (rootDir: string) => {
     baseUrl: `http://127.0.0.1:${address.port}`,
     close: async () => {
       await new Promise<void>((resolvePromise, rejectPromise) => {
+        const forceCloseTimer = setTimeout(() => {
+          for (const socket of sockets) {
+            socket.destroy();
+          }
+        }, 1_000);
+
+        forceCloseTimer.unref();
+
         server.close((error) => {
+          clearTimeout(forceCloseTimer);
+
           if (error) {
             rejectPromise(error);
             return;
@@ -490,6 +509,8 @@ const startStaticServer = async (rootDir: string) => {
 
           resolvePromise();
         });
+
+        server.closeIdleConnections?.();
       });
     },
   };
