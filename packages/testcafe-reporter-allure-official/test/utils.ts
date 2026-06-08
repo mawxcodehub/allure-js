@@ -1,8 +1,10 @@
+import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
 import process from "node:process";
+import { promisify } from "node:util";
 
 import type { TestResult, TestResultContainer } from "allure-js-commons";
 import { ContentType, attachment, step } from "allure-js-commons";
@@ -62,6 +64,7 @@ type AllureResultsWithTimestamps = AllureResults & {
 };
 
 const ALLURE_TEST_RUNTIME_KEY = "allureTestRuntime";
+const IS_WINDOWS_GITHUB_ACTIONS = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
 const DEFAULT_BROWSER_ARGS = [
   ...(process.platform === "darwin" ? ["--use-mock-keychain"] : []),
   ...(process.platform === "linux" ? ["--no-sandbox", "--password-store=basic"] : []),
@@ -76,18 +79,37 @@ const DEFAULT_BROWSER = (() => {
     return process.env.TESTCAFE_BROWSER;
   }
 
+  if (IS_WINDOWS_GITHUB_ACTIONS) {
+    return "chrome:headless";
+  }
+
   if (process.env.PW_CHROMIUM_PATH) {
     return createTestCafeBrowserAlias(process.env.PW_CHROMIUM_PATH);
   }
 
   return createTestCafeBrowserAlias();
 })();
+const getPositiveNumber = (value: string | undefined) => {
+  const numericValue = Number(value);
+
+  return Number.isFinite(numericValue) && numericValue > 0 ? numericValue : undefined;
+};
 const TESTCAFE_DEBUG_ENABLED = process.env.TESTCAFE_DEBUG === "1";
-const TESTCAFE_CAPTURE_BROWSER_LOGS = process.env.TESTCAFE_CAPTURE_BROWSER_LOGS === "1";
-const TESTCAFE_BROWSER_LOG_DIR = process.env.TESTCAFE_BROWSER_LOG_DIR;
+const TESTCAFE_CAPTURE_BROWSER_LOGS = process.env.TESTCAFE_CAPTURE_BROWSER_LOGS === "1" || IS_WINDOWS_GITHUB_ACTIONS;
+const TESTCAFE_BROWSER_LOG_DIR =
+  process.env.TESTCAFE_BROWSER_LOG_DIR ??
+  (IS_WINDOWS_GITHUB_ACTIONS && process.env.RUNNER_TEMP
+    ? join(process.env.RUNNER_TEMP, "testcafe-browser-logs")
+    : undefined);
+const TESTCAFE_CLEANUP_BROWSER_PROCESSES =
+  process.env.TESTCAFE_CLEANUP_BROWSER_PROCESSES === "1" || IS_WINDOWS_GITHUB_ACTIONS;
+const TESTCAFE_BROWSER_INIT_TIMEOUT_MS =
+  getPositiveNumber(process.env.TESTCAFE_BROWSER_INIT_TIMEOUT_MS) ?? (IS_WINDOWS_GITHUB_ACTIONS ? 45_000 : undefined);
 const DEFAULT_RUN_OPTIONS: Record<string, unknown> = {
   disableNativeAutomation: true,
+  ...(TESTCAFE_BROWSER_INIT_TIMEOUT_MS ? { browserInitTimeout: TESTCAFE_BROWSER_INIT_TIMEOUT_MS } : {}),
 };
+const execFileAsync = promisify(execFile);
 
 const CONTENT_TYPE_BY_EXTENSION: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -119,7 +141,7 @@ export const createTempFixtureDir = async (testDirName?: string) => {
   if (testDirName) {
     const fixtureDir = join(TESTCAFE_TEMP_ROOT, testDirName);
 
-    await rm(fixtureDir, { recursive: true, force: true });
+    await removePath(fixtureDir);
     await mkdir(fixtureDir, { recursive: true });
 
     return fixtureDir;
@@ -168,6 +190,62 @@ const logTestCafeDebug = (message: string, value?: unknown) => {
   const suffix = value === undefined ? "" : ` ${serializeDiagnosticValue(value)}`;
 
   console.error(`[testcafe-inline] ${message}${suffix}`);
+};
+
+const removePath = async (path: string, { ignoreErrors = false }: { ignoreErrors?: boolean } = {}) => {
+  try {
+    await rm(path, {
+      recursive: true,
+      force: true,
+      maxRetries: process.platform === "win32" ? 20 : 2,
+      retryDelay: 100,
+    });
+  } catch (error) {
+    if (!ignoreErrors) {
+      throw error;
+    }
+
+    logTestCafeDebug("temporary path cleanup failed", {
+      path,
+      error,
+    });
+  }
+};
+
+const cleanupTestCafeBrowserProcesses = async () => {
+  if (!TESTCAFE_CLEANUP_BROWSER_PROCESSES || process.platform !== "win32") {
+    return;
+  }
+
+  const command = `
+$ErrorActionPreference = 'SilentlyContinue'
+$processes = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object {
+  $_.CommandLine -like '*--user-data-dir=*\\testcafe\\chrome-profile-*' -or
+  $_.CommandLine -like '*--user-data-dir=*/testcafe/chrome-profile-*' -or
+  $_.CommandLine -like '*127.0.0.1*/browser/connect/*'
+})
+if ($processes.Count -gt 0) {
+  $ids = @($processes | ForEach-Object { $_.ProcessId })
+  $ids | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+  Write-Output ($ids -join ',')
+}
+`.trim();
+
+  try {
+    const { stdout, stderr } = await execFileAsync("powershell.exe", [
+      "-NoProfile",
+      "-NonInteractive",
+      "-Command",
+      command,
+    ]);
+
+    logTestCafeDebug("cleanup TestCafe browser processes done", {
+      stdout: stdout.trim(),
+      stderr: stderr.trim(),
+    });
+  } catch (error) {
+    logTestCafeDebug("cleanup TestCafe browser processes failed", error);
+  }
 };
 
 const isBrowserDescriptor = (browser: TestCafeBrowserOption): browser is { path: string; cmd?: string } =>
@@ -538,7 +616,7 @@ export const runTestCafeInlineTest = async (
       .map((filename) => join(testDir, filename));
 
     staticServer = await startStaticServer(testDir);
-    await rm(resolvedResultsDir, { recursive: true, force: true });
+    await removePath(resolvedResultsDir);
 
     await withEnv({ ...env, TESTCAFE_BASE_URL: staticServer.baseUrl }, async () => {
       process.chdir(executionCwd);
@@ -654,8 +732,12 @@ export const runTestCafeInlineTest = async (
         });
       } finally {
         logTestCafeDebug("testcafe.close start");
-        await testcafe.close();
-        logTestCafeDebug("testcafe.close done");
+        try {
+          await testcafe.close();
+          logTestCafeDebug("testcafe.close done");
+        } finally {
+          await cleanupTestCafeBrowserProcesses();
+        }
       }
     });
 
@@ -688,8 +770,8 @@ export const runTestCafeInlineTest = async (
       }
     }
 
-    await rm(resolvedResultsDir, { recursive: true, force: true });
-    await rm(testDir, { recursive: true, force: true });
+    await removePath(resolvedResultsDir, { ignoreErrors: true });
+    await removePath(testDir, { ignoreErrors: true });
   }
 };
 

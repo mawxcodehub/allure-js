@@ -138,10 +138,6 @@ jobs:
         env:
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/pw-browsers
           PW_CHROMIUM_PATH: ${{ steps.pw-chromium.outputs.path }}
-          TESTCAFE_BROWSER: ${{ matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' && 'chrome:headless' || '' }}
-          TESTCAFE_BROWSER_LOG_DIR: ${{ runner.temp }}/testcafe-browser-logs
-          TESTCAFE_CAPTURE_BROWSER_LOGS: ${{ matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' && '1' || '' }}
-          TESTCAFE_DEBUG: ${{ matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' && '1' || '' }}
         run: |
           yarn allure run --config ./allurerc.mjs --environment="${{ env.ALLURE_MATRIX_ENV }}" --dump="${{ env.ALLURE_DUMP_NAME }}" --rerun 2 -- node ./scripts/ci/run-suite.mjs test ${{ matrix.suite.id }}
 
@@ -150,7 +146,7 @@ jobs:
         env:
           TESTCAFE_BROWSER_LOG_DIR: ${{ runner.temp }}/testcafe-browser-logs
         run: |
-          node -e "const fs = require('node:fs'); const path = require('node:path'); const dir = process.env.TESTCAFE_BROWSER_LOG_DIR; if (!fs.existsSync(dir)) { console.log('No TestCafe browser log directory:', dir); process.exit(0); } const files = fs.readdirSync(dir).map((file) => path.join(dir, file)).filter((file) => fs.statSync(file).isFile()).sort(); if (!files.length) { console.log('No TestCafe browser log files in:', dir); process.exit(0); } for (const file of files) { const content = fs.readFileSync(file, 'utf8'); const lines = content.split(/\r?\n/); console.log(`\n===== ${file} (${content.length} bytes, ${lines.length} lines) =====`); console.log(lines.slice(-200).join('\n')); }"
+          node -e "const fs = require('node:fs'); const path = require('node:path'); const dir = process.env.TESTCAFE_BROWSER_LOG_DIR; if (!fs.existsSync(dir)) { console.log('No TestCafe browser log directory:', dir); process.exit(0); } const files = fs.readdirSync(dir).map((file) => path.join(dir, file)).filter((file) => fs.statSync(file).isFile()).sort(); if (!files.length) { console.log('No TestCafe browser log files in:', dir); process.exit(0); } for (const file of files) { const content = fs.readFileSync(file, 'utf8'); const lines = content.split(/\r?\n/); console.log(''); console.log('===== ' + file + ' (' + content.length + ' bytes, ' + lines.length + ' lines) ====='); console.log(lines.slice(-200).join('\n')); }"
 
       - name: Upload TestCafe browser logs
         if: ${{ always() && matrix.suite.id == 'testcafe' && matrix.os == 'windows-latest' }}
