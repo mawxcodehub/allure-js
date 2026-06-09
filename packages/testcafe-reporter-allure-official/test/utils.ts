@@ -95,7 +95,7 @@ const getPositiveNumber = (value: string | undefined) => {
 
   return Number.isFinite(numericValue) && numericValue > 0 ? numericValue : undefined;
 };
-const TESTCAFE_DEBUG_ENABLED = process.env.TESTCAFE_DEBUG === "1";
+const TESTCAFE_DEBUG_ENABLED = process.env.TESTCAFE_DEBUG === "1" || IS_WINDOWS_GITHUB_ACTIONS;
 const TESTCAFE_CAPTURE_BROWSER_LOGS = process.env.TESTCAFE_CAPTURE_BROWSER_LOGS === "1" || IS_WINDOWS_GITHUB_ACTIONS;
 const TESTCAFE_BROWSER_LOG_DIR =
   process.env.TESTCAFE_BROWSER_LOG_DIR ??
@@ -220,16 +220,29 @@ const cleanupTestCafeBrowserProcesses = async () => {
 
   const command = `
 $ErrorActionPreference = 'SilentlyContinue'
-$processes = @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object {
-  $_.CommandLine -like '*--user-data-dir=*\\testcafe\\chrome-profile-*' -or
-  $_.CommandLine -like '*--user-data-dir=*/testcafe/chrome-profile-*' -or
-  $_.CommandLine -like '*127.0.0.1*/browser/connect/*'
-})
-if ($processes.Count -gt 0) {
-  $ids = @($processes | ForEach-Object { $_.ProcessId })
-  $ids | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
-  Write-Output ($ids -join ',')
+function Get-TestCafeChromeProcess {
+  @(Get-CimInstance Win32_Process -Filter "Name = 'chrome.exe'" | Where-Object {
+    $_.CommandLine -like '*--user-data-dir=*\\testcafe\\chrome-profile-*' -or
+    $_.CommandLine -like '*--user-data-dir=*/testcafe/chrome-profile-*' -or
+    $_.CommandLine -like '*127.0.0.1*/browser/connect/*'
+  })
 }
+$processes = @(Get-TestCafeChromeProcess)
+$stopped = @($processes | ForEach-Object { $_.ProcessId })
+if ($stopped.Count -gt 0) {
+  $stopped | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }
+  $deadline = (Get-Date).AddSeconds(10)
+  do {
+    Start-Sleep -Milliseconds 200
+    $remaining = @(Get-TestCafeChromeProcess)
+  } while ($remaining.Count -gt 0 -and (Get-Date) -lt $deadline)
+} else {
+  $remaining = @()
+}
+[pscustomobject]@{
+  stopped = $stopped
+  remaining = @($remaining | ForEach-Object { $_.ProcessId })
+} | ConvertTo-Json -Compress
 `.trim();
 
   try {
@@ -492,6 +505,7 @@ const startStaticServer = async (rootDir: string) => {
     close: async () => {
       await new Promise<void>((resolvePromise, rejectPromise) => {
         const forceCloseTimer = setTimeout(() => {
+          server.closeAllConnections?.();
           for (const socket of sockets) {
             socket.destroy();
           }
@@ -780,19 +794,36 @@ export const runTestCafeInlineTest = async (
       return results;
     });
   } finally {
+    logTestCafeDebug("final cleanup start", {
+      resolvedResultsDir,
+      testDir,
+    });
+
     restoreAllureTestRuntime(previousAllureRuntime);
     process.chdir(oldCwd);
+    logTestCafeDebug("cwd restored", { cwd: oldCwd });
 
     if (staticServer) {
       try {
+        logTestCafeDebug("static server close start");
         await staticServer.close();
-      } catch {
+        logTestCafeDebug("static server close done");
+      } catch (error) {
         // Best effort cleanup for test harness resources.
+        logTestCafeDebug("static server close failed", error);
       }
     }
 
+    await cleanupTestCafeBrowserProcesses();
+
+    logTestCafeDebug("remove results dir start", { resolvedResultsDir });
     await removePath(resolvedResultsDir, { ignoreErrors: true });
+    logTestCafeDebug("remove results dir done", { resolvedResultsDir });
+
+    logTestCafeDebug("remove test dir start", { testDir });
     await removePath(testDir, { ignoreErrors: true });
+    logTestCafeDebug("remove test dir done", { testDir });
+    logTestCafeDebug("final cleanup done");
   }
 };
 
