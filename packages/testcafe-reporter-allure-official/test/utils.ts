@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { createRequire } from "node:module";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
@@ -64,6 +65,17 @@ type AllureResultsWithTimestamps = AllureResults & {
   timestamps: Map<string, Date>;
 };
 
+type TestCafeTempCleanupProcess = {
+  init?: () => Promise<boolean> | boolean;
+  addDirectory?: (path: string) => Promise<void> | void;
+  removeDirectory?: (path: string) => Promise<void> | void;
+  initialized?: boolean;
+  worker?: {
+    pid?: number;
+  } | null;
+  __allureCleanupPatched?: boolean;
+};
+
 const ALLURE_TEST_RUNTIME_KEY = "allureTestRuntime";
 const IS_WINDOWS_GITHUB_ACTIONS = process.platform === "win32" && process.env.GITHUB_ACTIONS === "true";
 const DEFAULT_BROWSER_ARGS = [
@@ -110,7 +122,9 @@ const DEFAULT_RUN_OPTIONS: Record<string, unknown> = {
   disableNativeAutomation: true,
   ...(TESTCAFE_BROWSER_INIT_TIMEOUT_MS ? { browserInitTimeout: TESTCAFE_BROWSER_INIT_TIMEOUT_MS } : {}),
 };
+const localRequire = createRequire(import.meta.url);
 const execFileAsync = promisify(execFile);
+const trackedTestCafeTempDirs = new Set<string>();
 
 const CONTENT_TYPE_BY_EXTENSION: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -168,6 +182,7 @@ const serializeDiagnosticValue = (value: unknown) => {
       (_key, nestedValue) => {
         if (nestedValue instanceof Error) {
           return {
+            ...Object.fromEntries(Object.entries(nestedValue)),
             name: nestedValue.name,
             message: nestedValue.message,
             stack: nestedValue.stack,
@@ -193,9 +208,9 @@ const logTestCafeDebug = (message: string, value?: unknown) => {
   console.error(`[testcafe-inline] ${message}${suffix}`);
 };
 
-const removePath = async (path: string, { ignoreErrors = false }: { ignoreErrors?: boolean } = {}) => {
+const removePath = async (targetPath: string, { ignoreErrors = false }: { ignoreErrors?: boolean } = {}) => {
   try {
-    await rm(path, {
+    await rm(targetPath, {
       recursive: true,
       force: true,
       maxRetries: process.platform === "win32" ? 20 : 2,
@@ -207,10 +222,72 @@ const removePath = async (path: string, { ignoreErrors = false }: { ignoreErrors
     }
 
     logTestCafeDebug("temporary path cleanup failed", {
-      path,
+      path: targetPath,
       error,
     });
   }
+};
+
+const disableTestCafeTempCleanupProcess = () => {
+  if (process.platform !== "win32") {
+    return;
+  }
+
+  try {
+    const cleanupProcess = localRequire(
+      "testcafe/lib/utils/temp-directory/cleanup-process",
+    ) as TestCafeTempCleanupProcess;
+
+    if (cleanupProcess.__allureCleanupPatched) {
+      return;
+    }
+
+    cleanupProcess.init = () => {
+      cleanupProcess.initialized = true;
+
+      return true;
+    };
+    cleanupProcess.addDirectory = (path) => {
+      trackedTestCafeTempDirs.add(path);
+    };
+    cleanupProcess.removeDirectory = (path) => {
+      trackedTestCafeTempDirs.add(path);
+    };
+    cleanupProcess.initialized = true;
+    cleanupProcess.__allureCleanupPatched = true;
+
+    logTestCafeDebug("TestCafe temp cleanup process disabled", {
+      cwd: process.cwd(),
+    });
+  } catch (error) {
+    logTestCafeDebug("TestCafe temp cleanup process disable failed", error);
+  }
+};
+
+const cleanupTrackedTestCafeTempDirs = async () => {
+  if (trackedTestCafeTempDirs.size === 0) {
+    return;
+  }
+
+  const tempDirs = [...trackedTestCafeTempDirs];
+
+  logTestCafeDebug("cleanup tracked TestCafe temp dirs start", { tempDirs });
+
+  for (const tempDir of tempDirs) {
+    await removePath(tempDir, { ignoreErrors: true });
+
+    const stillExists = await stat(tempDir)
+      .then(() => true)
+      .catch(() => false);
+
+    if (!stillExists) {
+      trackedTestCafeTempDirs.delete(tempDir);
+    }
+  }
+
+  logTestCafeDebug("cleanup tracked TestCafe temp dirs done", {
+    remaining: [...trackedTestCafeTempDirs],
+  });
 };
 
 const cleanupTestCafeBrowserProcesses = async () => {
@@ -654,6 +731,7 @@ export const runTestCafeInlineTest = async (
     await removePath(resolvedResultsDir);
 
     await withEnv({ ...env, TESTCAFE_BASE_URL: staticServer.baseUrl }, async () => {
+      disableTestCafeTempCleanupProcess();
       process.chdir(executionCwd);
 
       logTestCafeDebug("createTestCafe start", {
@@ -772,6 +850,7 @@ export const runTestCafeInlineTest = async (
           logTestCafeDebug("testcafe.close done");
         } finally {
           await cleanupTestCafeBrowserProcesses();
+          await cleanupTrackedTestCafeTempDirs();
         }
       }
     });
@@ -815,6 +894,7 @@ export const runTestCafeInlineTest = async (
     }
 
     await cleanupTestCafeBrowserProcesses();
+    await cleanupTrackedTestCafeTempDirs();
 
     logTestCafeDebug("remove results dir start", { resolvedResultsDir });
     await removePath(resolvedResultsDir, { ignoreErrors: true });
